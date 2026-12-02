@@ -47,6 +47,8 @@ LABEL org.opencontainers.image.title="hargassner-monitor" \
 ENV HARGASSNER_MONITOR_PORT=8080
 ENV HARGASSNER_SERIAL_DEVICE=/dev/ttyUSB0
 ENV HARGASSNER_MQTT_CLIENT_ID=hargassner-monitor
+# pm layout of the controller: sms-v5 (default) or hsv15
+ENV HARGASSNER_VARIANT=sms-v5
 # MQTT broker address (e.g tcp://localhost:1883 or ssl://localhost:8883)
 ENV HARGASSNER_MQTT_BROKER=tcp://localhost:1883
 # Optional username and password for MQTT

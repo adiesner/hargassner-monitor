@@ -53,7 +53,7 @@ func TestGetStoerungText_KnownAndUnknown(t *testing.T) {
 
 func TestHandleZRecord_SetAndQuit(t *testing.T) {
 	// ensure fresh stoerungRecord for test
-	stoerungRecord = newEmptyStoerungRecord(nodeStoerung)
+	stoerungRecord = newEmptyStoerungRecord()
 
 	// Simulate a Set event
 	fieldsSet := []string{"z", "18:39:41", "Stoerung", "Set", "7"}
@@ -95,7 +95,7 @@ func TestHandleZRecord_Duration(t *testing.T) {
 	// 2026/02/14 13:31:25 Handling Z record: fields:[z|14:20:20|Kessel|Leistungsbrand] <-- Hier beginnt der Leistungsbrand
 	// 2026/02/14 17:11:37 Handling Z record: fields:[z|18:00:32|Kessel|Aus] <-- Leistungsbrand endet
 
-	kesselRecord = newEmptyKesselRecord(nodeKessel)
+	kesselRecord = newEmptyKesselRecord()
 
 	// Start Zündung
 	handleZRecord([]string{"z", "14:10:40", "Kessel", "Zündung"}, "z 14:10:40 Kessel Zündung")
@@ -240,9 +240,12 @@ func TestControllerTimestamp(t *testing.T) {
 	}
 }
 
-// registerAllForTest registers every property like main does.
+// registerAllForTest registers the SMS variant's properties like main does.
 func registerAllForTest() {
 	registerStatusRecord(newEmptyStatusRecord())
+	registerStoerungRecord(stoerungRecord)
+	registerKesselRecord(kesselRecord)
+	registerMeldung(&meldung)
 }
 
 func TestHADiscoveryEntities(t *testing.T) {
@@ -358,11 +361,11 @@ func TestHADiscoveryMessages(t *testing.T) {
 	registerAllForTest()
 
 	selected, _ := parseHADiscovery("prozesswerte/aussenTemperaturAktuell")
-	messages, err := haDiscoveryMessages(selected, "homeassistant", "de")
+	messages, err := haDiscoveryMessages(haEntities, selected, "homeassistant", "de")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(messages) != len(haEntities)+len(retiredProperties) {
+	if len(messages) != len(haEntities)+len(unregisteredKeys(haEntities)) {
 		t.Fatalf("expected one message per property and retired property, got %d", len(messages))
 	}
 	// retired: empty payload removes the entity of an earlier version
@@ -395,7 +398,21 @@ func TestParseStatusRecordMapping(t *testing.T) {
 		property *homie.Property
 		want     string
 	}{
+		{"primary air", r.PrimaryAirFan.HomieProperty, "82"},
+		{"exhaust fan", r.ExhaustFan.HomieProperty, "1"},
 		{"O2", r.O2InExhaustGas.HomieProperty, "7.6"},
+		{"boiler", r.BoilerTemperature.HomieProperty, "79"},
+		{"exhaust gas", r.ExhaustGasTemperature.HomieProperty, "181"},
+		{"outdoor", r.CurrentOutdoorTemperature.HomieProperty, "1.7"},
+		{"outdoor average", r.AverageOutdoorTemperature.HomieProperty, "1.3"},
+		{"flow 1", r.FlowTemperatureCircuit1.HomieProperty, "58.3"},
+		{"flow 2", r.FlowTemperatureCircuit2.HomieProperty, "50.8"},
+		{"flow 1 set", r.FlowTemperatureCircuit1Set.HomieProperty, "59.6"},
+		{"flow 2 set", r.FlowTemperatureCircuit2Set.HomieProperty, "50.9"},
+		{"return boiler 2", r.ReturnBoiler2BufferTemp.HomieProperty, "67"},
+		{"boiler 1", r.BoilerTemperature1.HomieProperty, "54"},
+		{"feed rate", r.FeedRate.HomieProperty, "67"},
+		{"boiler set", r.BoilerSetTemperature.HomieProperty, "78"},
 		{"Boiler 2", r.BoilerTemperature2SM.HomieProperty, "47"},
 		{"buffer bottom", r.BufferTemperatureBottom.HomieProperty, "65"},
 		{"buffer top", r.BufferTemperatureTop.HomieProperty, "73"},

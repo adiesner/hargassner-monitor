@@ -220,9 +220,9 @@ func parseHADiscovery(value string) (map[string]bool, error) {
 // haDiscoveryMessages returns the retained messages to publish, keyed by
 // topic. Properties that are not selected get an empty payload, which
 // removes an entity that was discovered earlier.
-func haDiscoveryMessages(selected map[string]bool, prefix, language string) (map[string]string, error) {
+func haDiscoveryMessages(active map[string]haEntity, selected map[string]bool, prefix, language string) (map[string]string, error) {
 	messages := map[string]string{}
-	for key, e := range haEntities {
+	for key, e := range active {
 		payload := ""
 		if selected[key] {
 			data, err := json.Marshal(e.config(language))
@@ -234,31 +234,77 @@ func haDiscoveryMessages(selected map[string]bool, prefix, language string) (map
 		messages[e.configTopic(prefix)] = payload
 	}
 	// An empty retained config removes the entity from Home Assistant.
-	for _, key := range retiredProperties {
+	// The stored datatype selects the correct sensor/binary_sensor component.
+	for _, key := range unregisteredKeys(active) {
 		node, property, _ := strings.Cut(key, "/")
-		e := haEntity{Node: node, Property: property, DataType: homie.TypeFloat}
+		e := haEntity{Node: node, Property: property, DataType: knownProperties[key]}
 		messages[e.configTopic(prefix)] = ""
 	}
 	return messages, nil
 }
 
-// retiredProperties were published by earlier versions but mapped to fields
-// of the pm record that only carry constants on the controllers seen so far
-// (see issue #69). Their retained topics are cleared on connect, so neither
-// Home Assistant nor other subscribers keep showing stale values.
-var retiredProperties = []string{
-	"prozesswerte/unterdruckAktuell",
-	"prozesswerte/unterdruckGemittelt",
-	"prozesswerte/unterdruckSoll",
-	"heizkreis1/HK1FR25",
-	"heizkreis2/HK2FR25",
+// knownProperties lists every property this version can publish: the
+// properties of both controller variants plus the keys retired in earlier
+// versions (see issue #69). Properties not registered by the active variant
+// are cleared from the broker on connect, so switching variants does not
+// leave stale values or Home Assistant entities behind.
+var knownProperties = map[string]homie.PropertyType{
+	"prozesswerte/kesselzustand":             homie.TypeInteger,
+	"prozesswerte/primaerLuftGeblaese":       homie.TypeInteger,
+	"prozesswerte/saugluftGeblaese":          homie.TypeInteger,
+	"prozesswerte/o2InAbgas":                 homie.TypeFloat,
+	"prozesswerte/kesselTemperatur":          homie.TypeInteger,
+	"prozesswerte/rauchgasTemperatur":        homie.TypeInteger,
+	"prozesswerte/aussenTemperaturAktuell":   homie.TypeFloat,
+	"prozesswerte/aussenTemperaturGemittelt": homie.TypeFloat,
+	"prozesswerte/ruecklaufBoiler2":          homie.TypeInteger,
+	"prozesswerte/boiler1Temperatur":         homie.TypeInteger,
+	"prozesswerte/foerderMenge":              homie.TypeInteger,
+	"prozesswerte/boiler1SollTemperatur":     homie.TypeInteger,
+	"prozesswerte/BoilerTemperature2SM":      homie.TypeFloat,
+	"prozesswerte/pufferTemperaturUnten":     homie.TypeInteger,
+	"prozesswerte/pufferTemperaturOben":      homie.TypeInteger,
+	"prozesswerte/stromEinschub":             homie.TypeFloat,
+	"prozesswerte/stromAscheaustragung":      homie.TypeFloat,
+	"prozesswerte/stromRaumaustragung":       homie.TypeFloat,
+	"prozesswerte/o2Soll":                    homie.TypeFloat,
+	"prozesswerte/meldung":                   homie.TypeString,
+	"heizkreis1/vorlaufTemperatur":           homie.TypeFloat,
+	"heizkreis1/vorlaufSollTemperatur":       homie.TypeFloat,
+	"heizkreis2/vorlaufTemperatur":           homie.TypeFloat,
+	"heizkreis2/vorlaufSollTemperatur":       homie.TypeFloat,
+	"kessel/DauerLetzteZuendung":             homie.TypeInteger,
+	"kessel/DauerLetzterLeistungsbrand":      homie.TypeInteger,
+	"kessel/AnzahlZuendungen":                homie.TypeInteger,
+	"stoerung/nr":                            homie.TypeInteger,
+	"stoerung/text":                          homie.TypeString,
+	"stoerung/active":                        homie.TypeBoolean,
+	"stoerung/lastActive":                    homie.TypeString,
+	"prozesswerte/unterdruckAktuell":         homie.TypeFloat,
+	"prozesswerte/unterdruckGemittelt":       homie.TypeFloat,
+	"prozesswerte/unterdruckSoll":            homie.TypeFloat,
+	"heizkreis1/HK1FR25":                     homie.TypeFloat,
+	"heizkreis2/HK2FR25":                     homie.TypeFloat,
 }
 
-// retiredHomieTopics returns the retained Homie topics of retiredProperties:
-// the value and the property attributes.
-func retiredHomieTopics() []string {
+// unregisteredKeys returns the sorted keys of knownProperties that the active
+// variant did not register.
+func unregisteredKeys(registered map[string]haEntity) []string {
+	keys := make([]string, 0, len(knownProperties))
+	for key := range knownProperties {
+		if _, ok := registered[key]; !ok {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// retiredHomieTopics returns the retained Homie topics of the properties the
+// active variant did not register: the value and the property attributes.
+func retiredHomieTopics(registered map[string]haEntity) []string {
 	var topics []string
-	for _, key := range retiredProperties {
+	for _, key := range unregisteredKeys(registered) {
 		base := "homie/" + homieDeviceID + "/" + key
 		for _, suffix := range []string{"", "/$name", "/$datatype", "/$unit", "/$format", "/$settable", "/$retained"} {
 			topics = append(topics, base+suffix)
@@ -278,7 +324,7 @@ func publishHADiscovery() {
 	if haDiscoverySelected == nil {
 		return
 	}
-	messages, err := haDiscoveryMessages(haDiscoverySelected, haDiscoveryPrefix, haLanguage)
+	messages, err := haDiscoveryMessages(haEntities, haDiscoverySelected, haDiscoveryPrefix, haLanguage)
 	if err != nil {
 		log.Printf("could not build Home Assistant discovery: %v", err)
 		return

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -32,24 +33,26 @@ var nodeHeizkreis2 = homieDevice.AddNode("heizkreis2", "Heizkreis 2", "Heizkreis
 var nodeStoerung = homieDevice.AddNode("stoerung", "Störung", "Störung")
 var nodeKessel = homieDevice.AddNode("kessel", "Kessel", "Kessel")
 
-var stoerungRecord = newEmptyStoerungRecord(nodeStoerung)
-var kesselRecord = newEmptyKesselRecord(nodeKessel)
+var stoerungRecord = newEmptyStoerungRecord()
+var kesselRecord = newEmptyKesselRecord()
 
-var meldung = newMeldung(nodeProcessWerte)
+var meldung = newMeldung()
 
 type MultiLanguageString struct {
 	EN string
 	DE string
 }
 
-func newMeldung(node *homie.Node) StatusField[string] {
-	ret := StatusField[string]{
+func newMeldung() StatusField[string] {
+	return StatusField[string]{
 		Id:   "meldung",
 		Name: MultiLanguageString{EN: "Message", DE: "Meldung"},
 		Unit: "",
 	}
-	registerStatusField(&ret, node, "prozesswerte")
-	return ret
+}
+
+func registerMeldung(field *StatusField[string]) {
+	registerStatusField(field, nodeProcessWerte, "prozesswerte")
 }
 
 type StatusField[T any] struct {
@@ -62,6 +65,7 @@ type StatusField[T any] struct {
 }
 
 type StatusRecord struct {
+	Kesselzustand              StatusField[int]
 	PrimaryAirFan              StatusField[int]
 	ExhaustFan                 StatusField[int]
 	O2InExhaustGas             StatusField[float64]
@@ -101,34 +105,34 @@ type KesselRecord struct {
 	lastLeistungsbrandStart    time.Time
 }
 
-func newEmptyKesselRecord(node *homie.Node) *KesselRecord {
-	ret := &KesselRecord{
+func newEmptyKesselRecord() *KesselRecord {
+	return &KesselRecord{
 		DauerLetzteZuendung:        StatusField[int]{Id: "DauerLetzteZuendung", Name: MultiLanguageString{EN: "Duration Last Ignition", DE: "Dauer letzte Zündung"}, Unit: "s"},
 		DauerLetzterLeistungsbrand: StatusField[int]{Id: "DauerLetzterLeistungsbrand", Name: MultiLanguageString{EN: "Duration Last Power Fire", DE: "Dauer letzter Leistungsbrand"}, Unit: "s"},
 		AnzahlZuendungen:           StatusField[int]{Id: "AnzahlZuendungen", Name: MultiLanguageString{EN: "Number of Ignitions", DE: "Anzahl Zündungen"}, Unit: ""},
 	}
-
-	registerStatusField(&ret.DauerLetzteZuendung, node, "kessel")
-	registerStatusField(&ret.DauerLetzterLeistungsbrand, node, "kessel")
-	registerStatusField(&ret.AnzahlZuendungen, node, "kessel")
-
-	return ret
 }
 
-func newEmptyStoerungRecord(node *homie.Node) *StoerungRecord {
-	ret := &StoerungRecord{
+func registerKesselRecord(r *KesselRecord) {
+	registerStatusField(&r.DauerLetzteZuendung, nodeKessel, "kessel")
+	registerStatusField(&r.DauerLetzterLeistungsbrand, nodeKessel, "kessel")
+	registerStatusField(&r.AnzahlZuendungen, nodeKessel, "kessel")
+}
+
+func newEmptyStoerungRecord() *StoerungRecord {
+	return &StoerungRecord{
 		StoerungNr:     StatusField[int]{Id: "nr", Name: MultiLanguageString{EN: "Error Number", DE: "Störungsnummer"}, Unit: ""},
 		StoerungText:   StatusField[string]{Id: "text", Name: MultiLanguageString{EN: "Error Text", DE: "Störungstext"}, Unit: ""},
 		StoerungActive: StatusField[bool]{Id: "active", Name: MultiLanguageString{EN: "Error Active", DE: "Störung Aktiv"}, Unit: ""},
 		LastActive:     StatusField[string]{Id: "lastActive", Name: MultiLanguageString{EN: "Last Active", DE: "Letzte Aktivität"}, Unit: ""},
 	}
+}
 
-	registerStatusField(&ret.StoerungNr, node, "stoerung")
-	registerStatusField(&ret.StoerungText, node, "stoerung")
-	registerStatusField(&ret.StoerungActive, node, "stoerung")
-	registerStatusField(&ret.LastActive, node, "stoerung")
-
-	return ret
+func registerStoerungRecord(r *StoerungRecord) {
+	registerStatusField(&r.StoerungNr, nodeStoerung, "stoerung")
+	registerStatusField(&r.StoerungText, nodeStoerung, "stoerung")
+	registerStatusField(&r.StoerungActive, nodeStoerung, "stoerung")
+	registerStatusField(&r.LastActive, nodeStoerung, "stoerung")
 }
 
 func (field *StatusField[T]) SetValue(value T) {
@@ -154,6 +158,7 @@ func (field *StatusField[T]) SetValue(value T) {
 
 func newEmptyStatusRecord() *StatusRecord {
 	return &StatusRecord{
+		Kesselzustand:              StatusField[int]{Id: "kesselzustand", Name: MultiLanguageString{EN: "Boiler State", DE: "Kesselzustand"}, Unit: ""},
 		PrimaryAirFan:              StatusField[int]{Id: "primaerLuftGeblaese", Name: MultiLanguageString{EN: "Primary Air Fan", DE: "Primärluftgebläse"}, Unit: "%"},
 		ExhaustFan:                 StatusField[int]{Id: "saugluftGeblaese", Name: MultiLanguageString{EN: "Exhaust Fan", DE: "Saugluftgebläse"}, Unit: "%"},
 		O2InExhaustGas:             StatusField[float64]{Id: "o2InAbgas", Name: MultiLanguageString{EN: "O2 in Exhaust Gas", DE: "O2 im Abgas"}, Unit: "%"},
@@ -222,15 +227,43 @@ func readinessProbe(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("Service is ready"))
 }
 
-func parseField[T any](fields []string, index int, field StatusField[T]) {
+// parseIntValue accepts both integer ("65") and integral float ("65.0")
+// representations that the controllers use for integer fields.
+func parseIntValue(value string) (int, error) {
+	if parsed, err := strconv.Atoi(value); err == nil {
+		return parsed, nil
+	}
+	parsed, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed != math.Trunc(parsed) {
+		return 0, fmt.Errorf("not an integer: %q", value)
+	}
+	if parsed < float64(math.MinInt) || parsed > float64(math.MaxInt) {
+		return 0, fmt.Errorf("integer out of range: %q", value)
+	}
+	return int(parsed), nil
+}
+
+// parseField parses fields[index] into field. An optional scale multiplies
+// float values (e.g. mA to A); it is not supported for other types.
+func parseField[T any](fields []string, index int, field *StatusField[T], scale ...float64) {
 	if index >= len(fields) {
 		log.Fatalf("index %d out of range for fields", index)
+	}
+	factor := 1.0
+	if len(scale) > 0 {
+		factor = scale[0]
 	}
 	value := fields[index]
 	var fieldValue T
 	switch any(field.Value).(type) {
 	case int:
-		parsedValue, err := strconv.Atoi(value)
+		if factor != 1 {
+			log.Fatalf("scale not supported for int field %s", field.Id)
+		}
+		parsedValue, err := parseIntValue(value)
 		if err != nil {
 			log.Printf("invalid int field[%d] [%s]: %v (fields: %s)", index, field.Id, err, strings.Join(fields, "|"))
 			return
@@ -242,8 +275,11 @@ func parseField[T any](fields []string, index int, field StatusField[T]) {
 			log.Printf("invalid float field[%d] [%s]: %v (fields: %s)", index, field.Id, err, strings.Join(fields, "|"))
 			return
 		}
-		fieldValue = any(parsedValue).(T)
+		fieldValue = any(parsedValue * factor).(T)
 	case string:
+		if factor != 1 {
+			log.Fatalf("scale not supported for string field %s", field.Id)
+		}
 		fieldValue = any(value).(T)
 	default:
 		log.Fatalf("unsupported consumer type for field %s at %d", field.Id, index)
@@ -256,36 +292,36 @@ func parseStatusRecord(fields []string, record *StatusRecord) error {
 		return fmt.Errorf("not enough fields")
 	}
 
-	parseField(fields, 1, record.PrimaryAirFan)
-	parseField(fields, 2, record.ExhaustFan)
-	parseField(fields, 3, record.O2InExhaustGas)
-	parseField(fields, 4, record.BoilerTemperature)
-	parseField(fields, 5, record.ExhaustGasTemperature)
-	parseField(fields, 6, record.CurrentOutdoorTemperature)
-	parseField(fields, 7, record.AverageOutdoorTemperature)
-	parseField(fields, 8, record.FlowTemperatureCircuit1)
-	parseField(fields, 9, record.FlowTemperatureCircuit2)
-	parseField(fields, 10, record.FlowTemperatureCircuit1Set)
-	parseField(fields, 11, record.FlowTemperatureCircuit2Set)
-	parseField(fields, 12, record.ReturnBoiler2BufferTemp)
-	parseField(fields, 13, record.BoilerTemperature1)
-	parseField(fields, 14, record.FeedRate)
-	parseField(fields, 15, record.BoilerSetTemperature)
+	parseField(fields, 1, &record.PrimaryAirFan)
+	parseField(fields, 2, &record.ExhaustFan)
+	parseField(fields, 3, &record.O2InExhaustGas)
+	parseField(fields, 4, &record.BoilerTemperature)
+	parseField(fields, 5, &record.ExhaustGasTemperature)
+	parseField(fields, 6, &record.CurrentOutdoorTemperature)
+	parseField(fields, 7, &record.AverageOutdoorTemperature)
+	parseField(fields, 8, &record.FlowTemperatureCircuit1)
+	parseField(fields, 9, &record.FlowTemperatureCircuit2)
+	parseField(fields, 10, &record.FlowTemperatureCircuit1Set)
+	parseField(fields, 11, &record.FlowTemperatureCircuit2Set)
+	parseField(fields, 12, &record.ReturnBoiler2BufferTemp)
+	parseField(fields, 13, &record.BoilerTemperature1)
+	parseField(fields, 14, &record.FeedRate)
+	parseField(fields, 15, &record.BoilerSetTemperature)
 	// The mapping from here on was derived from a 26 h raw recording on
 	// SMS V5.0i firmware (see issue #69). Fields 16 to 18 (underpressure)
 	// and 25 (HK2 FR25) only carried constants (0 or 140 = no sensor) and
 	// are not published.
-	parseField(fields, 24, record.BoilerTemperature2SM)
+	parseField(fields, 24, &record.BoilerTemperature2SM)
 	// Assumed buffer sensors; confirm against the controller display.
-	parseField(fields, 41, record.BufferTemperatureBottom)
-	parseField(fields, 42, record.BufferTemperatureTop)
+	parseField(fields, 41, &record.BufferTemperatureBottom)
+	parseField(fields, 42, &record.BufferTemperatureTop)
 	// Field 44 runs with the feed screw, 45 as well and alone at the start of
 	// ash removal, 46 only while the grate is cleaned.
-	parseField(fields, 44, record.MotorCurrentFeedScrew)
-	parseField(fields, 45, record.MotorCurrentRoomDischarge)
-	parseField(fields, 46, record.MotorCurrentAshDischarge)
+	parseField(fields, 44, &record.MotorCurrentFeedScrew)
+	parseField(fields, 45, &record.MotorCurrentRoomDischarge)
+	parseField(fields, 46, &record.MotorCurrentAshDischarge)
 	// Assumed O2 set value (8 to 9.7 %); confirm against the display.
-	parseField(fields, 47, record.O2Set)
+	parseField(fields, 47, &record.O2Set)
 
 	return nil
 }
@@ -374,7 +410,7 @@ func onConnected(client mqtt.Client) {
 	// retain flag, so only publishAllHomieAttributes stores it on the broker.
 	homieDevice.SetState(homie.StateReady)
 	publishAllHomieAttributes()
-	for _, topic := range retiredHomieTopics() {
+	for _, topic := range retiredHomieTopics(haEntities) {
 		mqttClient.Publish(topic, 0, true, "")
 	}
 	publishHADiscovery()
@@ -466,6 +502,12 @@ func main() {
 
 	log.Printf("Starting hargassner-monitor version %s (build %s, commit %s)", version, build, commit)
 
+	variant, err := selectVariant(getEnv("HARGASSNER_VARIANT", variantSMSV5))
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("Using controller variant %s", variant.name)
+
 	serialDevice := getEnv("HARGASSNER_SERIAL_DEVICE", "/dev/ttyUSB0")
 
 	if value := getEnv("HARGASSNER_MAX_DATA_AGE", ""); value != "" {
@@ -492,8 +534,12 @@ func main() {
 	}
 
 	statusRecord := newEmptyStatusRecord()
-
-	registerStatusRecord(statusRecord)
+	variant.register(statusRecord)
+	registerStoerungRecord(stoerungRecord)
+	registerMeldung(&meldung)
+	if variant.kesselEvents {
+		registerKesselRecord(kesselRecord)
+	}
 
 	discovery, err := parseHADiscovery(getEnv("HARGASSNER_HA_DISCOVERY", ""))
 	if err != nil {
@@ -593,7 +639,7 @@ func main() {
 			if len(fields) > 0 {
 				switch fields[0] {
 				case "pm":
-					err := parseStatusRecord(fields, statusRecord)
+					err := variant.parse(fields, statusRecord)
 					if err != nil {
 						log.Println("Error parsing status record:", err)
 						continue

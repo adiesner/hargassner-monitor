@@ -53,7 +53,9 @@ docker run --rm \
     ghcr.io/rhierlmeier/hargassner-monitor:latest
 ```
 
-Replace `/dev/ttyUSB0` with the appropriate serial device on your system.
+Replace `/dev/ttyUSB0` with the appropriate serial device on your system. 
+
+For an HSV15-family controller (e.g. Pellets Classic), add `-e HARGASSNER_VARIANT=hsv15`.
 
 # Environment Variables
 
@@ -70,6 +72,7 @@ The application uses the following environment variables:
 - `HARGASSNER_HA_DISCOVERY`: Publishes Home Assistant MQTT discovery configs, see below. `all` for every property, or a comma-separated list of `<node>/<property>` (e.g. `prozesswerte/aussenTemperaturAktuell`). Default is empty: no discovery.
 - `HARGASSNER_HA_DISCOVERY_PREFIX`: Discovery prefix of Home Assistant. Default is `homeassistant`.
 - `HARGASSNER_HA_LANGUAGE`: Language of the entity names in Home Assistant, `en` or `de`. Default is `en`.
+- `HARGASSNER_VARIANT`: `pm` layout of the controller: `sms-v5` (default) for the SMS V5.0i layout or `hsv15` for the HSV15-family layout (e.g. a Pellets Classic). Any other value is fatal. See [Controller variants](#controller-variants).
 - `TZ`: Time zone of the controller (e.g. `Europe/Berlin`). Controller records carry only the time of day; `stoerung/lastActive` is built from it in this time zone. Default is UTC.
 
 ## Readiness
@@ -83,9 +86,54 @@ it is only detected this way. After a start, the monitor allows
 probe; a restart does not fix a silent controller.
 
 
+## Controller variants
+
+`HARGASSNER_VARIANT` selects the layout of the `pm` record:
+
+- `sms-v5` (default): the SMS V5.0i layout described in the property tables
+  below (the community 39-element list).
+- `hsv15`: the HSV15-family layout used by a Hargassner Pellets Classic. The
+  controller sends about 94–96 tokens; only the documented/confirmed tokens
+  are parsed:
+
+| Token | Property | Notes |
+|---:|---|---|
+| 1 | `prozesswerte/kesselzustand` | Boiler state code |
+| 2 | `prozesswerte/o2InAbgas` | O2 in flue gas, % |
+| 3 | `prozesswerte/kesselTemperatur` | °C |
+| 4 | `prozesswerte/rauchgasTemperatur` | °C |
+| 5 / 6 | `prozesswerte/aussenTemperaturAktuell` / `aussenTemperaturGemittelt` | °C |
+| 7 | `heizkreis1/vorlaufTemperatur` | °C (HK1 flow) |
+| 9 | `heizkreis1/vorlaufSollTemperatur` | °C (HK1 flow setpoint) |
+| 11 | `prozesswerte/boiler1Temperatur` | °C |
+| 13 | `prozesswerte/foerderMenge` | Fuel feed %, `Brennstoffmenge` |
+| 14 | `prozesswerte/boiler1SollTemperatur` | °C, `Kesselsolltemperatur` (historic property name) |
+| 17 | `prozesswerte/stromEinschub` | Feed-screw current; the wire value is mA, published in A |
+| 18 | `prozesswerte/stromRaumaustragung` | Room-discharge current, A |
+
+Properties this controller does not deliver are not published, and their
+retained Homie topics and Home Assistant discovery configs are cleared on
+connect: HK2, the primary/suction fans, boiler 2, the buffer temperatures,
+the ash current, and the O2 set value. The Kessel duration/count properties
+are also not published because HSV15 `z` events are not mapped yet.
+
+`140.0` on a temperature field means "sensor not connected" (e.g. HK2),
+`125` is the no-sensor sentinel of the Puffer field, and `100.0` marks a
+remote control that is not fitted.
+
+`prozesswerte/kesselzustand` is only published for `hsv15`; codes are
+community reverse-engineering and may vary by firmware (0 Heizung aus,
+4 Kessel-Start, 6 Zündüberwachung, 7 Zündung, 9 Leistungsbrand,
+10 Gluterhaltung, …). Tokens 21 (Luftmenge) and later are not mapped yet.
+
+`HARGASSNER_HA_DISCOVERY=all` selects only the properties registered by the
+active variant. An explicit `HARGASSNER_HA_DISCOVERY` list must not contain
+properties the active variant does not register; they are rejected as
+unknown.
+
 ## MQTT Homie Devices, Nodes, and Properties
 
-The application publishes the status values of the Hargassner heating system. It follows the [MQTT Homie specification](https://homieiot.github.io/specification/). Below is the structure of the Homie device, nodes, and properties used in this application.
+The application publishes the status values of the Hargassner heating system. It follows the [MQTT Homie specification](https://homieiot.github.io/specification/). Below is the structure of the Homie device, nodes, and properties used for the `sms-v5` variant; see [Controller variants](#controller-variants) for the `hsv15` subset.
 
 ### Device
 
@@ -195,9 +243,9 @@ at the Homie topics, which stay unchanged.
   `payload_on: "true"`, `payload_off: "false"`; strings become `sensor`.
 - An entity is available while `homie/hargassner/$state` is `ready`.
 - Properties that are not selected get an empty retained config, which
-  removes an entity discovered earlier. A property removed from the code
-  leaves its config on the broker; clear it by hand with an empty retained
-  message.
+  removes an entity discovered earlier. Properties that the active variant
+  does not register (and the legacy properties retired in earlier versions)
+  are cleared automatically when the monitor connects.
 
 ### Migrating from hand-written MQTT entities
 
