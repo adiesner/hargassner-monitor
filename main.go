@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
@@ -598,7 +600,6 @@ func main() {
 	}
 
 	log.Printf("Reading from on %s", serialDevice)
-	reader := bufio.NewReader(port)
 
 	// handle signals for graceful shutdown
 	sigs := make(chan os.Signal, 1)
@@ -607,52 +608,11 @@ func main() {
 	done := make(chan bool, 1)
 
 	go func() {
-		reader.ReadString('\n')
-
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				if err.Error() != "Port has been closed" {
-					log.Printf("error reading from serial: %v", err)
-				}
-				done <- true
-				return
-			}
-			lastSerialData.Store(time.Now().UnixNano())
-
-			line, err = strconv.Unquote(strings.Replace(strconv.Quote(line), `\\x`, `\x`, -1))
-			if err != nil {
-				log.Printf("error unquoting line: %v", err)
-				continue
-			}
-
-			line = latin1ToUTF8(line)
-
-			if logRaw {
-				log.Printf("raw: %q", line)
-			}
-
-			fields := strings.Fields(strings.TrimSpace(line))
-
-			//log.Printf("Received fields: %s", strings.Join(fields, "|"))
-
-			if len(fields) > 0 {
-				switch fields[0] {
-				case "pm":
-					err := variant.parse(fields, statusRecord)
-					if err != nil {
-						log.Println("Error parsing status record:", err)
-						continue
-					}
-				case "z":
-					{
-						handleZRecord(fields, line)
-					}
-				default:
-					fmt.Print("Unknown record receive:" + line)
-				}
-			}
+		err := processControllerStream(port, variant, statusRecord, logRaw)
+		if err != nil && err.Error() != "Port has been closed" {
+			log.Printf("error reading from serial: %v", err)
 		}
+		done <- true
 	}()
 
 	select {
@@ -686,6 +646,68 @@ func latin1ToUTF8(s string) string {
 		runes[i] = rune(s[i])
 	}
 	return string(runes)
+}
+
+// scanControllerRecords splits the serial stream into records. The controller
+// terminates tm records with CR only and pm/z records with LF, so a reader
+// that splits only on LF would glue a tm record to the following pm/z record
+// and lose the data.
+func scanControllerRecords(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if i := bytes.IndexAny(data, "\r\n"); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	if atEOF && len(data) > 0 {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
+}
+
+// processControllerStream reads and dispatches the controller's tm, pm and z
+// records until the reader fails.
+func processControllerStream(r io.Reader, variant controllerVariant, statusRecord *StatusRecord, logRaw bool) error {
+	scanner := bufio.NewScanner(r)
+	scanner.Split(scanControllerRecords)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			continue
+		}
+		lastSerialData.Store(time.Now().UnixNano())
+		handleControllerLine(line, variant, statusRecord, logRaw)
+	}
+	return scanner.Err()
+}
+
+func handleControllerLine(line string, variant controllerVariant, statusRecord *StatusRecord, logRaw bool) {
+	line, err := strconv.Unquote(strings.Replace(strconv.Quote(line), `\\x`, `\x`, -1))
+	if err != nil {
+		log.Printf("error unquoting line: %v", err)
+		return
+	}
+
+	line = latin1ToUTF8(line)
+
+	if logRaw {
+		log.Printf("raw: %q", line)
+	}
+
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) == 0 {
+		return
+	}
+
+	switch fields[0] {
+	case "tm":
+		// Timestamp record; the controller sends it before a pm/z record.
+	case "pm":
+		if err := variant.parse(fields, statusRecord); err != nil {
+			log.Println("Error parsing status record:", err)
+		}
+	case "z":
+		handleZRecord(fields, line)
+	default:
+		fmt.Printf("Unknown record receive:%s\n", line)
+	}
 }
 
 // now is replaceable in tests.
